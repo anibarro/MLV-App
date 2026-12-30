@@ -33,6 +33,7 @@
 #include "darkframe.h"
 #include "../../processing/raw_processing.h"
 #include "../camid/camera_id.h"
+#include "../video_mlv.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -191,8 +192,78 @@ void freeLLRawProcObject(mlvObject_t * video)
     df_free(video);
     free_luts(video->llrawproc->raw2ev, video->llrawproc->ev2raw);
     free_pixel_maps(&(video->llrawproc->focus_pixel_map), &(video->llrawproc->bad_pixel_map));
+    free(video->llrawproc->pixel_difference);
+    free(video->llrawproc->pixel_level);
     dualiso_cleanup_mix_curve();
     free(video->llrawproc);
+}
+
+/* measure some frames spread over the clip, because the scene hides or imitates focus pixels in a single one */
+static void measure_pixel_errors(mlvObject_t * video)
+{
+    struct raw_info * raw_info = &video->RAWI.raw_info;
+    size_t raw_pixel_count = (size_t)raw_info->width * raw_info->height;
+    int frames = MIN(getMlvFrames(video), 9);
+
+    uint16_t * frame = malloc(video->RAWI.xRes * video->RAWI.yRes * sizeof(uint16_t));
+    float * difference = calloc(raw_pixel_count, sizeof(float));
+    float * level = calloc(raw_pixel_count, sizeof(float));
+    if (!frame || !difference || !level)
+    {
+        free(frame);
+        free(difference);
+        free(level);
+        return;
+    }
+
+    /* reading a frame overwrites the header of the frame which is being processed */
+    mlv_vidf_hdr_t current_header = video->VIDF;
+    for (int i = 0; i < frames; i++)
+    {
+        uint64_t frame_index = (uint64_t)i * (getMlvFrames(video) - 1) / MAX(frames - 1, 1);
+        if (getMlvRawFrameUint16(video, frame_index, frame)) continue;
+
+        add_pixel_errors(difference,
+                         level,
+                         frame,
+                         video->RAWI.xRes,
+                         video->RAWI.yRes,
+                         video->VIDF.panPosX,
+                         video->VIDF.panPosY,
+                         raw_info->width,
+                         raw_info->height,
+                         raw_info->black_level,
+                         raw_info->white_level,
+                         video->llrawproc->diso_validity);
+    }
+    video->VIDF = current_header;
+    free(frame);
+
+    video->llrawproc->pixel_difference = difference;
+    video->llrawproc->pixel_level = level;
+}
+
+/* the maps list every position where a focus pixel can be, fixing the ones that are fine only costs detail */
+static void prepare_focus_pixel_map(mlvObject_t * video, int crop_rec, int unified_mode)
+{
+    load_focus_pixel_map(&video->llrawproc->focus_pixel_map,
+                         &video->llrawproc->fpm_status,
+                         video->IDNT.cameraModel,
+                         video->RAWI.raw_info.width,
+                         video->RAWI.raw_info.height,
+                         crop_rec,
+                         unified_mode);
+    if (video->llrawproc->fpm_status != 2) return;
+
+    /* the map is reset often, for example while moving a slider, so measure only once per clip */
+    if (!video->llrawproc->pixel_level) measure_pixel_errors(video);
+    if (!video->llrawproc->pixel_level) return;
+
+    keep_wrong_focus_pixels(&video->llrawproc->focus_pixel_map,
+                            video->llrawproc->pixel_difference,
+                            video->llrawproc->pixel_level,
+                            video->RAWI.raw_info.width,
+                            video->RAWI.raw_info.height);
 }
 
 /* all low level raw processing takes place here */
@@ -255,6 +326,7 @@ void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t
         int crop_rec = (llrpDetectFocusDotFixMode(video) == 2) ? 1 : (video->llrawproc->focus_pixels == 2);
         /* if raw data is lossless set unified mode */
         int unified_mode = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? 5 : 0;
+        if (video->llrawproc->fpm_status == 0) prepare_focus_pixel_map(video, crop_rec, unified_mode);
         fix_focus_pixels(&video->llrawproc->focus_pixel_map,
                          &video->llrawproc->fpm_status,
                          raw_image_buff,

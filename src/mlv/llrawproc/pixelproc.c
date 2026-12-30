@@ -1076,36 +1076,14 @@ static int fpm_get_video_mode(int32_t raw_width, int32_t raw_height, int crop_re
     }
 }
 
-void fix_focus_pixels(pixel_map * focus_pixel_map,
-                      int * fpm_status,
-                      uint16_t * image_data,
-                      uint32_t camera_id,
-                      uint16_t width,
-                      uint16_t height,
-                      uint16_t pan_x,
-                      uint16_t pan_y,
-                      int32_t raw_width,
-                      int32_t raw_height,
-                      int crop_rec,
-                      int unified_mode,
-                      int average_method,
-                      int dual_iso,
-                      int * raw2ev,
-                      int * ev2raw)
+void load_focus_pixel_map(pixel_map * focus_pixel_map,
+                          int * fpm_status,
+                          uint32_t camera_id,
+                          int32_t raw_width,
+                          int32_t raw_height,
+                          int crop_rec,
+                          int unified_mode)
 {
-    int w = width;
-    int h = height;
-    int cropX = (pan_x + 7) & ~7;
-    int cropY = pan_y & ~1;
-
-    if(raw2ev == NULL)
-    {
-#ifndef STDOUT_SILENT
-        err_printf("raw2ev LUT error\n");
-#endif
-        return;
-    }
-
 fpm_check:
     // fpm_status: 0 = not loaded, 1 = not exists (generate), 2 = loaded/generated (interpolate), 3 = no focus pixel map is generated (unsupported camera)
     switch(*fpm_status)
@@ -1217,6 +1195,122 @@ fpm_check:
             }
             goto fpm_check;
         }
+        default:
+            break;
+    }
+}
+
+void add_pixel_errors(float * difference,
+                      float * level,
+                      uint16_t * image_data,
+                      uint16_t width,
+                      uint16_t height,
+                      uint16_t pan_x,
+                      uint16_t pan_y,
+                      int32_t raw_width,
+                      int32_t raw_height,
+                      int32_t black_level,
+                      int32_t white_level,
+                      int dual_iso)
+{
+    int w = width;
+    int cropX = (pan_x + 7) & ~7;
+    int cropY = pan_y & ~1;
+    /* a clipped pixel hides its error */
+    int clipped = black_level + (white_level - black_level) * 9 / 10;
+    /* rows two apart have different exposures in dual iso */
+    int other_row = dual_iso ? 0 : 2 * w;
+
+    #pragma omp parallel for
+    for (int y = 2; y < MIN(height - 2, raw_height - cropY); y++)
+    {
+        for (int x = 2; x < MIN(w - 2, raw_width - cropX); x++)
+        {
+            uint16_t * pixel = image_data + x + y*w;
+            int left = pixel[-2];
+            int right = pixel[2];
+            int up = other_row ? pixel[-other_row] : left;
+            int down = other_row ? pixel[other_row] : right;
+            if (MAX(MAX(left, right), MAX(up, down)) >= clipped) continue;
+
+            float neighbours = (left + right + up + down) / 4.0f;
+            size_t i = (x + cropX) + (size_t)(y + cropY) * raw_width;
+            difference[i] += pixel[0] - neighbours;
+            level[i] += neighbours - black_level;
+        }
+    }
+}
+
+void keep_wrong_focus_pixels(pixel_map * focus_pixel_map, float * difference, float * level, int32_t raw_width, int32_t raw_height)
+{
+    size_t count = 0;
+    for (size_t m = 0; m < focus_pixel_map->count; m++)
+    {
+        pixel_xy pixel = focus_pixel_map->pixels[m];
+        int known = 0;
+        float sum = 0;
+        float squares = 0;
+
+        /* real focus pixels along a row have the same error, but fine detail in the picture makes
+           errors that differ. every map repeats at a distance of 24 pixels (or a part of it) */
+        for (int x = pixel.x - 4*24; x <= pixel.x + 4*24; x += 24)
+        {
+            if (x < 0 || x >= raw_width || pixel.y < 0 || pixel.y >= raw_height) continue;
+            size_t i = x + (size_t)pixel.y * raw_width;
+            if (level[i] <= 0) continue;
+
+            float error = difference[i] / level[i];
+            sum += error;
+            squares += error * error;
+            known++;
+        }
+
+        if (known > 2)
+        {
+            float error = sum / known;
+            float uncertainty = sqrtf(MAX(squares / known - error * error, 0) / (known - 1));
+            /* drop it only if the error is known well enough, and is invisible or could be chance */
+            if (uncertainty < 0.1f && fabsf(error) < MAX(0.04f, 2.5f * uncertainty)) continue;
+        }
+        focus_pixel_map->pixels[count++] = pixel;
+    }
+    focus_pixel_map->count = count;
+}
+
+void fix_focus_pixels(pixel_map * focus_pixel_map,
+                      int * fpm_status,
+                      uint16_t * image_data,
+                      uint32_t camera_id,
+                      uint16_t width,
+                      uint16_t height,
+                      uint16_t pan_x,
+                      uint16_t pan_y,
+                      int32_t raw_width,
+                      int32_t raw_height,
+                      int crop_rec,
+                      int unified_mode,
+                      int average_method,
+                      int dual_iso,
+                      int * raw2ev,
+                      int * ev2raw)
+{
+    int w = width;
+    int h = height;
+    int cropX = (pan_x + 7) & ~7;
+    int cropY = pan_y & ~1;
+
+    if(raw2ev == NULL)
+    {
+#ifndef STDOUT_SILENT
+        err_printf("raw2ev LUT error\n");
+#endif
+        return;
+    }
+
+    load_focus_pixel_map(focus_pixel_map, fpm_status, camera_id, raw_width, raw_height, crop_rec, unified_mode);
+
+    switch(*fpm_status)
+    {
         case 2: // interpolate pixels
         {
 #ifndef STDOUT_SILENT

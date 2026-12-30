@@ -47,6 +47,32 @@ void free_luts(int * raw2ev, int * ev2raw);
 /* do chroma smoothing with methods: 2x2, 3x3 and 5x5 */
 void chroma_smooth(int method, uint16_t * image_data, int width, int height, int black, int white, int * raw2ev, int * ev2raw);
 
+/* load or generate the map of all possible focus pixels, does nothing if this is done already */
+void load_focus_pixel_map(pixel_map * focus_pixel_map,
+                          int * fpm_status,
+                          uint32_t camera_id,
+                          int32_t raw_width,
+                          int32_t raw_height,
+                          int crop_rec,
+                          int unified_mode);
+
+/* add up how far each pixel is off from its neighbours of the same color, and the level of these neighbours */
+void add_pixel_errors(float * difference,
+                      float * level,
+                      uint16_t * image_data,
+                      uint16_t width,
+                      uint16_t height,
+                      uint16_t pan_x,
+                      uint16_t pan_y,
+                      int32_t raw_width,
+                      int32_t raw_height,
+                      int32_t black_level,
+                      int32_t white_level,
+                      int dual_iso);
+
+/* remove the pixels from the map which are not off in this clip */
+void keep_wrong_focus_pixels(pixel_map * focus_pixel_map, float * difference, float * level, int32_t raw_width, int32_t raw_height);
+
 /* fix focus raw pixels */
 void fix_focus_pixels(pixel_map * focus_pixel_map,
                       int * fpm_status,

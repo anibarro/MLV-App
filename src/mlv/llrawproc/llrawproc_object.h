@@ -91,6 +91,10 @@ typedef struct
     pixel_map focus_pixel_map;
     pixel_map bad_pixel_map;
 
+    /* sums over some frames for each raw pixel, used to find the focus pixels which are really off */
+    float * pixel_difference;
+    float * pixel_level;
+
     /* stripe corrections */
     stripes_correction stripe_corrections;
 
