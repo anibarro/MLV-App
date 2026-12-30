@@ -408,7 +408,8 @@ malloc_error:
     return 0;
 }
 
-static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, int raw_height)
+/* mode is an optional addition to the file name, for example "_3x3" */
+static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, int raw_height, const char * mode)
 {
     const char * file_ext = ".fpm";
 #ifndef STDOUT_SILENT
@@ -423,7 +424,7 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
     }
 
     char file_name[1024];
-    sprintf(file_name, "%x_%ix%i%s", camera_id, raw_width, raw_height, file_ext);
+    sprintf(file_name, "%x_%ix%i%s%s", camera_id, raw_width, raw_height, mode, file_ext);
     FILE* f = fopen(file_name, "r");
     if(!f) return 0;
     
@@ -1076,6 +1077,172 @@ static int fpm_get_video_mode(int32_t raw_width, int32_t raw_height, int crop_re
     }
 }
 
+int load_custom_focus_pixel_map(pixel_map * focus_pixel_map,
+                                uint32_t camera_id,
+                                int32_t raw_width,
+                                int32_t raw_height,
+                                int sampling_x,
+                                int sampling_y)
+{
+    char mode[32];
+    sprintf(mode, "_%ix%i", sampling_x, sampling_y);
+    return load_pixel_map(focus_pixel_map, camera_id, raw_width, raw_height, mode);
+}
+
+void add_pixel_errors(float * difference,
+                      float * level,
+                      uint16_t * image_data,
+                      uint16_t width,
+                      uint16_t height,
+                      uint16_t pan_x,
+                      uint16_t pan_y,
+                      int32_t raw_width,
+                      int32_t raw_height,
+                      int32_t black_level,
+                      int32_t white_level,
+                      int dual_iso)
+{
+    int w = width;
+    int cropX = (pan_x + 7) & ~7;
+    int cropY = pan_y & ~1;
+    /* a clipped pixel hides its error */
+    int clipped = black_level + (white_level - black_level) * 9 / 10;
+    /* rows two apart have different exposures in dual iso */
+    int other_row = dual_iso ? 0 : 2 * w;
+
+    #pragma omp parallel for
+    for (int y = 2; y < MIN(height - 2, raw_height - cropY); y++)
+    {
+        for (int x = 2; x < MIN(w - 2, raw_width - cropX); x++)
+        {
+            uint16_t * pixel = image_data + x + y*w;
+            int left = pixel[-2];
+            int right = pixel[2];
+            int up = other_row ? pixel[-other_row] : left;
+            int down = other_row ? pixel[other_row] : right;
+            if (MAX(MAX(left, right), MAX(up, down)) >= clipped) continue;
+
+            float neighbours = (left + right + up + down) / 4.0f;
+            size_t i = (x + cropX) + (size_t)(y + cropY) * raw_width;
+            difference[i] += pixel[0] - neighbours;
+            level[i] += neighbours - black_level;
+        }
+    }
+}
+
+/* focus pixels along a row have similar errors, but fine detail in the picture does not */
+static int is_similar_error(float * difference, float * level, int i, int j)
+{
+    if (level[i] <= 0 || level[j] <= 0) return 0;
+
+    float a = difference[i] / level[i];
+    float b = difference[j] / level[j];
+    float smaller = MIN(fabsf(a), fabsf(b));
+    float bigger = MAX(fabsf(a), fabsf(b));
+    return a * b > 0 && smaller > 0.05f && bigger < 3 * smaller;
+}
+
+/* sum up the matches at all positions of the map, moved by shift */
+static int count_matches(pixel_map * map, uint8_t * matches, int w, int shift)
+{
+    int sum = 0;
+    for (size_t m = 0; m < map->count; m++)
+    {
+        int i = map->pixels[m].x + map->pixels[m].y * w + shift;
+        if (matches[i] > 1) sum += matches[i] - 1;
+    }
+    return sum;
+}
+
+int custom_focus_pixel_map_fits(pixel_map * custom_map,
+                                uint32_t camera_id,
+                                float * difference,
+                                float * level,
+                                int32_t raw_width,
+                                int32_t raw_height)
+{
+    const int period = 24; /* all maps repeat at this distance in a row */
+    int w = raw_width;
+    int h = raw_height;
+    int fits = 0;
+    pixel_map default_map = { PIX_FOCUS, 0, 0, NULL };
+    /* 0 = not in the default map, 1 = in the default map, 2 or 3 = has the same error as one or both pixels a period away */
+    uint8_t * matches = calloc((size_t)w * h, sizeof(uint8_t));
+
+    int min_x = w, max_x = -1, min_y = h, max_y = -1;
+    for (size_t m = 0; m < custom_map->count; m++)
+    {
+        min_x = MIN(min_x, custom_map->pixels[m].x);
+        max_x = MAX(max_x, custom_map->pixels[m].x);
+        min_y = MIN(min_y, custom_map->pixels[m].y);
+        max_y = MAX(max_y, custom_map->pixels[m].y);
+    }
+
+    if (matches && custom_map->count
+        && min_x >= 0 && max_x < w && min_y >= 0 && max_y < h
+        && load_pixel_map(&default_map, camera_id, w, h, ""))
+    {
+        for (size_t m = 0; m < default_map.count; m++)
+        {
+            int x = default_map.pixels[m].x;
+            int y = default_map.pixels[m].y;
+            if (x < period || x >= w - period || y < 0 || y >= h) continue;
+
+            int i = x + y * w;
+            matches[i] = 1;
+            /* focus pixels are at least 8 apart in a row, the same error only 4 beside is a horizontal line in the picture */
+            if (is_similar_error(difference, level, i, i + 4)) continue;
+            matches[i] += is_similar_error(difference, level, i, i - period);
+            matches[i] += is_similar_error(difference, level, i, i + period);
+        }
+
+        int score = count_matches(custom_map, matches, w, 0);
+        /* too dark or no focus pixels here */
+        fits = score > (int)custom_map->count / 2;
+
+        /* if the sensor was cropped differently, the map fits better at another place of the default map */
+        pixel_xy first = custom_map->pixels[0];
+        pixel_xy last = custom_map->pixels[custom_map->count - 1];
+        #pragma omp parallel for reduction(&&:fits)
+        for (int dy = -min_y; dy < h - max_y; dy++)
+        {
+            for (int dx = -min_x; dx < w - max_x; dx++)
+            {
+                int shift = dx + dy * w;
+                if (!shift || !fits) continue;
+                if (!matches[first.x + first.y * w + shift] || !matches[last.x + last.y * w + shift]) continue;
+                if (count_matches(custom_map, matches, w, shift) >= score) fits = 0;
+            }
+        }
+
+        /* rows of focus pixels which only the default map has would stay in the picture */
+        for (size_t m = 0; m < custom_map->count; m++)
+        {
+            matches[custom_map->pixels[m].x + custom_map->pixels[m].y * w] = 0;
+        }
+        int missed_rows = 0;
+        #pragma omp parallel for reduction(+:missed_rows)
+        for (int y = 0; y < h; y++)
+        {
+            for (int start = 0; start < period; start++)
+            {
+                int in_a_row = 0;
+                for (int x = start; x < w; x += period)
+                {
+                    in_a_row = (matches[x + y * w] == 3) ? in_a_row + 1 : 0;
+                    if (in_a_row == 6) missed_rows++;
+                }
+            }
+        }
+        /* a single one can be chance */
+        if (missed_rows > 1) fits = 0;
+    }
+
+    free(matches);
+    free(default_map.pixels);
+    return fits;
+}
+
 void fix_focus_pixels(pixel_map * focus_pixel_map,
                       int * fpm_status,
                       uint16_t * image_data,
@@ -1112,7 +1279,7 @@ fpm_check:
     {
         case 0: // load fpm
         {
-            if(load_pixel_map(focus_pixel_map, camera_id, raw_width, raw_height))
+            if(load_pixel_map(focus_pixel_map, camera_id, raw_width, raw_height, ""))
             {
                 *fpm_status = 2;
             }
@@ -1344,7 +1511,7 @@ bpm_check:
                 case 3: // Map mode
                 {
                     // load .bpm
-                    load_pixel_map(bad_pixel_map, camera_id, raw_width, raw_height);
+                    load_pixel_map(bad_pixel_map, camera_id, raw_width, raw_height, "");
                     *bpm_status = 2; // interpolate no matter map is loaded or not
                     break;
                 }

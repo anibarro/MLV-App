@@ -89,6 +89,7 @@ typedef struct
 
     /* pixel maps */
     pixel_map focus_pixel_map;
+    int custom_fpm_status; // custom focus pixel map status: 0 = not checked, 1 = fits to the clip, 2 = not exists or does not fit
     pixel_map bad_pixel_map;
 
     /* stripe corrections */
